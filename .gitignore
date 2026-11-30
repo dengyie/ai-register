@@ -87,3 +87,7 @@ apps/web/node_modules/
 
 # local Claude session/scratch (never commit)
 .claude/
+
+# alias supply pool carries account credentials — never commit
+single_alias_pool.txt
+single_alias_pool.txt.bak-*

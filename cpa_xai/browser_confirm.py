@@ -1133,25 +1133,48 @@ const ft = (f.innerText || '');
 if (ft.includes('隐私偏好') || ft.includes('全部允许') || /cookie/i.test(ft)) {
   return 'skip_cookie_form';
 }
+const dump = () => {
+  const els = Array.from(f.querySelectorAll('input,button')).map((el) => ({
+    tag: el.tagName.toLowerCase(),
+    type: el.getAttribute('type') || '',
+    name: el.getAttribute('name') || '',
+    value: String(el.getAttribute('value') || '').slice(0, 24),
+    text: String(el.innerText || '').trim().slice(0, 16),
+  }));
+  return JSON.stringify(els).slice(0, 700);
+};
+const before = dump();
+// `action` must appear EXACTLY ONCE in the POST body, else xAI answers
+// "Failed to deserialize form body: duplicate field `action`" (2026-11-30).
+// Two live shapes exist: (a) a hidden input[name=action]; (b) submit buttons
+// that carry name=action themselves. Handle both without double-serializing.
+const btns = Array.from(f.querySelectorAll(
+  'button[type=submit], input[type=submit], button:not([type])'
+));
+const btnWithAction = btns.find((b) => (b.getAttribute('name') || '') === 'action');
 let a = f.querySelector('input[name=action]');
-if (!a) {
-  a = document.createElement('input');
-  a.type = 'hidden';
-  a.name = 'action';
-  f.appendChild(a);
-}
-a.value = 'allow';
-// Prefer name=value attributes on submit buttons when present
-for (const b of f.querySelectorAll('button[type=submit], input[type=submit]')) {
-  const t = String(b.innerText || b.value || '').trim();
-  if (t === '允许' || t === 'Allow' || t === 'Authorize' || t === 'Approve') {
-    if (!b.name) b.setAttribute('name', 'action');
-    if (!b.value || b.value === 'deny' || b.value === 'reject') {
-      try { b.value = 'allow'; } catch (e) {}
+let mode;
+if (btnWithAction) {
+  if (a) a.remove();
+  for (const b of btns) {
+    const t = String(b.innerText || b.value || '').trim();
+    if (t === '允许' || t === 'Allow' || t === 'Authorize' || t === 'Approve') {
+      b.setAttribute('name', 'action');
+      b.value = 'allow';
     }
   }
+  mode = 'btn';
+} else {
+  if (!a) {
+    a = document.createElement('input');
+    a.type = 'hidden';
+    a.name = 'action';
+    f.appendChild(a);
+  }
+  a.value = 'allow';
+  mode = 'hidden';
 }
-return 'ok:allow';
+return 'ok:' + mode + ' dom=' + before;
             """
         )
         label = ret if isinstance(ret, str) and ret else "ok"

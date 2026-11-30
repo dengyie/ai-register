@@ -2683,7 +2683,10 @@ def _hotmail_imap_get_code(
     host = host or "outlook.office365.com"
     if log_callback:
         log_callback(f"[Debug] Hotmail/Outlook IMAP 连接: host={host} user={mailbox_email}")
-    imap = imaplib.IMAP4_SSL(host, 993, timeout=45)
+    # 本机 TUN/fake-ip 会吞掉 993，直连必 SSLEOFError；有代理配置时走 CONNECT。
+    imap = _http_proxy_imap_ssl(host, 993, timeout=45, log_callback=log_callback)
+    if imap is None:
+        imap = imaplib.IMAP4_SSL(host, 993, timeout=45)
     auth_string = f"user={mailbox_email}\x01auth=Bearer {access_token}\x01\x01"
     imap.authenticate("XOAUTH2", lambda _: auth_string.encode())
     # nace.ai/Drex (and many senders) land in Junk, not INBOX; scan both by
@@ -3051,6 +3054,86 @@ def _parse_http_proxy_url(proxy: str) -> tuple[str, int] | None:
     return host, int(port)
 
 
+def _http_proxy_imap_ssl(
+    host: str, port: int = 993, timeout: int = 45, log_callback=None
+):
+    """Connect IMAP over the configured HTTP proxy via CONNECT.
+
+    本机 TUN/fake-ip 会把 993 直接吞掉（直连报 SSLEOFError），而 REST 通道又因
+    IMAP scope 的 token 必 401 —— 所以 hotmail/outlook 取码要让 IMAP 走与浏览器
+    相同的出口代理，用 HTTP CONNECT 打隧道（镜像 Gmail IMAP 路径）。池网关的
+    basic auth 放在 Proxy-Authorization。无配置代理时返回 None（调用方回退直连）。
+
+    Python 3.14 把 ``IMAP4.file`` 提成了只读 property（底层 ``_file``），子类按
+    运行时暴露的哪种属性来设置（3.12 及以下仍是普通实例属性）。
+    """
+    import base64 as _b64
+    import imaplib as _imap
+    import socket as _socket
+    import ssl as _ssl
+    from urllib.parse import urlparse
+
+    proxy_url = (
+        str(config.get("hotmail_imap_proxy") or "").strip() or get_configured_proxy()
+    )
+    proxy_hp = _parse_http_proxy_url(proxy_url)
+    if not proxy_hp:
+        return None
+    ph, pp = proxy_hp
+
+    try:
+        import certifi as _certifi
+        ctx = _ssl.create_default_context(cafile=_certifi.where())
+    except Exception:
+        ctx = _ssl.create_default_context()
+
+    auth = ""
+    _raw = proxy_url if "://" in proxy_url else "http://" + proxy_url
+    _u = urlparse(_raw)
+    if _u.username:
+        _creds = (_u.username or "") + ":" + (_u.password or "")
+        auth = "Basic " + _b64.b64encode(_creds.encode()).decode()
+
+    class _ProxyIMAP4SSL(_imap.IMAP4_SSL):
+        def open(self, host, port=993, timeout=None):
+            self.host = host
+            self.port = port
+            sock = _socket.create_connection((ph, pp), timeout=timeout or 45)
+            try:
+                req = f"CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n"
+                if auth:
+                    req += f"Proxy-Authorization: {auth}\r\n"
+                sock.sendall((req + "\r\n").encode())
+                buf = b""
+                while b"\r\n\r\n" not in buf:
+                    chunk = sock.recv(4096)
+                    if not chunk:
+                        break
+                    buf += chunk
+                    if len(buf) > 8192:
+                        break
+                status_line = buf.split(b"\r\n", 1)[0]
+                if b"200" not in status_line:
+                    raise OSError(f"IMAP proxy CONNECT failed: {status_line!r}")
+                self.sock = ctx.wrap_socket(sock, server_hostname=host)
+                if isinstance(getattr(type(self), "file", None), property):
+                    self._file = self.sock.makefile("rb")
+                else:
+                    self.file = self.sock.makefile("rb")
+            except Exception:
+                try:
+                    sock.close()
+                except Exception:
+                    pass
+                raise
+
+    if log_callback:
+        log_callback(
+            f"[Debug] Hotmail/Outlook IMAP 走代理 CONNECT: {ph}:{pp} -> {host}:{port}"
+        )
+    return _ProxyIMAP4SSL(host, port, timeout=timeout)
+
+
 def _gmail_imap_connect(mailbox_email, app_password, log_callback=None):
     import imaplib
     import socket as _socket
@@ -3108,7 +3191,11 @@ def _gmail_imap_connect(mailbox_email, app_password, log_callback=None):
                         self.sock = _imap_ctx.wrap_socket(
                             sock, server_hostname=host
                         )
-                        self.file = self.sock.makefile("rb")
+                        # Python 3.14: IMAP4.file 是只读 property（底层 _file）
+                        if isinstance(getattr(type(self), "file", None), property):
+                            self._file = self.sock.makefile("rb")
+                        else:
+                            self.file = self.sock.makefile("rb")
                     except Exception:
                         try:
                             sock.close()
@@ -5294,21 +5381,25 @@ try {
     window.__netLog = [];
     const cap = (e) => { try { window.__netLog.push(e); if (window.__netLog.length > 80) window.__netLog.shift(); } catch(_){} };
     const of = window.fetch;
+    const reqBody = (init) => { try { return String((init && init.body) || '').slice(0, 300); } catch(_) { return ''; } };
     window.fetch = function(){
       const a = arguments;
+      let q = '';
+      try { q = reqBody(a[1]); if (!q && a[0] && a[0].body) q = String(a[0].body).slice(0, 300); } catch(_) {}
       return of.apply(this, a).then(r => {
         try {
           const u = (a[0] && a[0].url) || a[0];
           const cl = r.clone();
-          cl.text().then(b => cap({u: String(u), s: r.status, b: String(b).slice(0, 220)})).catch(() => cap({u: String(u), s: r.status, b: ''}));
+          cl.text().then(b => cap({u: String(u), s: r.status, q, b: String(b).slice(0, 220)})).catch(() => cap({u: String(u), s: r.status, q, b: ''}));
         } catch(_) {}
         return r;
       });
     };
     const oo = XMLHttpRequest.prototype.open, os = XMLHttpRequest.prototype.send;
     XMLHttpRequest.prototype.open = function(m, u){ this.__u = u; this.__m = m; return oo.apply(this, arguments); };
-    XMLHttpRequest.prototype.send = function(){
-      this.addEventListener('load', () => { try { cap({u: String(this.__u), s: this.status, b: String(this.responseText || '').slice(0, 220)}); } catch(_){} });
+    XMLHttpRequest.prototype.send = function(body){
+      const q = String(body || '').slice(0, 300);
+      this.addEventListener('load', () => { try { cap({u: String(this.__u), s: this.status, q, b: String(this.responseText || '').slice(0, 220)}); } catch(_){} });
       return os.apply(this, arguments);
     };
   }

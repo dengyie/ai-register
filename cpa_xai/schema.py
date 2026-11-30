@@ -18,16 +18,17 @@ DEFAULT_BASE_URL = "https://cli-chat-proxy.grok.com/v1"
 
 # Aligned with grokbuild-proxy internal/upstream/client.go defaults:
 #   DefaultClientIdentifier="grok-pager", DefaultUserAgent dual-tag,
-#   DefaultClientVersion="0.2.93", DefaultTokenAuth="xai-grok-cli".
+#   DefaultClientVersion="1.0.13", DefaultTokenAuth="xai-grok-cli".
 # Carrying the official CLI identity eliminates the 426 "version (none)
 # outdated" gateway response on cli-chat-proxy.grok.com. A 403 from
 # /v1/responses is account-side entitlement (no free Build chat grant),
 # not a header mismatch.
+# 2026-11-30: gateway now rejects 0.2.93 — 426 demands >= 1.0.13.
 DEFAULT_CLIENT_HEADERS: dict[str, str] = {
-    "x-grok-client-version": "0.2.93",
+    "x-grok-client-version": "1.0.13",
     "x-xai-token-auth": "xai-grok-cli",
     "x-grok-client-identifier": "grok-pager",
-    "User-Agent": "grok-pager/0.2.93 grok-shell/0.2.93 (linux; x86_64)",
+    "User-Agent": "grok-pager/1.0.13 grok-shell/1.0.13 (linux; x86_64)",
 }
 
 
